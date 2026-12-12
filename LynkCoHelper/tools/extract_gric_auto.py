@@ -6,7 +6,7 @@ extract_gric_auto.py —— GRIC X-SIGNATURE 密钥全自动提取（CI / 无本
 与 extract_appsecret_github_action.py 共用模拟器 / APK 自动安装基础设施，
 但提取链路完全不同：**不走 JDWP**（GRIC 提取无反调试对抗），纯堆内存取证：
 
-    冷启动模拟器 -> 装最新 APK -> 正常启动 App（无 -D）->
+    冷启动模拟器 -> 装固定 v4.2.7 APK（Release 留存资产）-> 正常启动 App（无 -D）->
     自动点隐私协议 -> 等 SDK 初始化（无需登录：密钥启动时即解密进
     配置对象）-> extract_gric_key.py scan（dump 堆 -> 三级候选 ->
     HAR 离线复算 -> 写 geely_env.json）
@@ -50,6 +50,7 @@ KVM 120）/ EMU_HEADLESS=1 / LYNKCO_IMAGE_ABI。GitHub Actions 工作流见
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import platform
@@ -71,6 +72,12 @@ import extract_gric_key as gk                    # noqa: E402
 CONSENT_TEXTS = ("同意", "允许", "确定", "继续", "立即体验", "我知道了", "跳过", "进入应用")
 CANDIDATES_FILE = os.path.join(os.getcwd(), "gric_candidates.json")
 
+# 提取固定使用的 APK 版本：堆锚点（deviceModel ±2KB）与壳的崩溃/重启行为
+# 都随版本变化，提取链路必须与验证 HAR 的抓包版本一致，故钉死版本而非
+# 跟 latest。Release 资产由 fetch-lynkco-apk 留存（apk-vX.Y.Z 不会变动）。
+GRIC_APK_VERSION = "4.2.7"
+GRIC_APK_SHA256 = "6fb697625b471a7fe5d1d8e5038b58e35f73e0812fcee015e2142d1bdb309b31"
+
 
 def _wait_sec():
     v = os.environ.get("GRIC_WAIT_SEC")
@@ -89,6 +96,30 @@ def _platform_guard():
     if sys.platform.startswith("linux") and machine != "x86_64":
         sys.exit("[!] Linux ARM64 无官方 emulator 包。请改用 x86_64 Linux、"
                  "Apple Silicon Mac 或 arm64 真机（本地版 tools/extract_gric_key.py scan）。")
+
+
+def ensure_apk():
+    """固定安装 v4.2.7 APK；设备上已是该版本则复用现有安装。
+
+    默认走 core.ensure_apk(None) 会钉死 legacy 4.2.9（JDWP 入口用），
+    这里改用 auto.resolve_apk 按 GRIC_APK_VERSION 取 Release 留存资产，
+    并做 sha256 校验（资产不变，防下载损坏/被替换）。
+    LYNKCO_APK_PATH 环境变量仍可指定本地 APK 覆盖。"""
+    if core._app_installed() and core._installed_app_version() == GRIC_APK_VERSION:
+        print(f"[*] 已安装领克 App v{GRIC_APK_VERSION}，复用现有安装")
+        return
+    apk = auto.resolve_apk(argparse.Namespace(apk=None, apk_version=GRIC_APK_VERSION))
+    if os.path.basename(apk) == f"lynkco-v{GRIC_APK_VERSION}.apk":
+        h = hashlib.sha256()
+        with open(apk, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != GRIC_APK_SHA256:
+            os.remove(apk)
+            sys.exit(f"[!] v{GRIC_APK_VERSION} APK sha256 校验失败，已删除；"
+                     "请重跑或检查 Release 资产 apk-v4.2.7。")
+        print(f"[*] v{GRIC_APK_VERSION} APK sha256 校验通过")
+    auto.ensure_apk(apk)
 
 
 def tap_consent():
@@ -284,7 +315,7 @@ def main():
     print(f"[*] adb: {adb_path}")
 
     auto.ensure_device(args.avd)
-    auto.ensure_apk()
+    ensure_apk()
     ensure_root()
     snaps = launch_app_and_wait()
 
